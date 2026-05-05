@@ -10,6 +10,22 @@
 #include <ngx_http.h>
 #include <nginx.h>
 
+/* Per-worker seq for $request_id (separate address space per worker process). */
+
+static uint64_t  ngx_http_request_id_seq;
+
+
+static uint64_t
+ngx_http_request_id_mix64(uint64_t z)
+{
+    z ^= z >> 33;
+    z *= 0xff51afd7ed558ccdULL;
+    z ^= z >> 33;
+    z *= 0xc4ceb9fe1a85ec53ULL;
+    z ^= z >> 33;
+    return z;
+}
+
 
 static ngx_http_variable_t *ngx_http_add_prefix_variable(ngx_conf_t *cf,
     ngx_str_t *name, ngx_uint_t flags);
@@ -2298,11 +2314,12 @@ static ngx_int_t
 ngx_http_variable_request_id(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data)
 {
-    u_char  *id;
-
-#if (NGX_OPENSSL)
-    u_char   random_bytes[16];
-#endif
+    uint64_t  seq;
+    uint64_t  t;
+    uint64_t  lo;
+    uint64_t  hi;
+    u_char    raw[16];
+    u_char   *id;
 
     id = ngx_pnalloc(r->pool, 32);
     if (id == NULL) {
@@ -2316,20 +2333,20 @@ ngx_http_variable_request_id(ngx_http_request_t *r,
     v->len = 32;
     v->data = id;
 
-#if (NGX_OPENSSL)
+    seq = ++ngx_http_request_id_seq;
 
-    if (RAND_bytes(random_bytes, 16) == 1) {
-        ngx_hex_dump(id, random_bytes, 16);
-        return NGX_OK;
-    }
+    t = ((uint64_t) (uint32_t) ngx_time() << 32)
+        | (uint32_t) ngx_current_msec;
 
-    ngx_ssl_error(NGX_LOG_ERR, r->connection->log, 0, "RAND_bytes() failed");
+    lo = ngx_http_request_id_mix64(seq
+                                   ^ (((uint64_t) (uint32_t) ngx_pid) << 32)
+                                   ^ t);
+    hi = ngx_http_request_id_mix64((seq << 17) ^ (t >> 1)
+                                   ^ (uint64_t) (uint32_t) ngx_pid);
 
-#endif
-
-    ngx_sprintf(id, "%08xD%08xD%08xD%08xD",
-                (uint32_t) ngx_random(), (uint32_t) ngx_random(),
-                (uint32_t) ngx_random(), (uint32_t) ngx_random());
+    ngx_memcpy(raw, &lo, 8);
+    ngx_memcpy(raw + 8, &hi, 8);
+    ngx_hex_dump(id, raw, 16);
 
     return NGX_OK;
 }
